@@ -209,6 +209,12 @@ button {
   color: #b82824;
 }
 
+.save-status {
+  color: var(--sell);
+  font-size: 13px;
+  font-weight: 700;
+}
+
 .file-button {
   background: var(--surface);
   border-color: var(--line);
@@ -1126,7 +1132,7 @@ td {
                     <th>佣金</th>
                     <th>印花税</th>
                     <th>过户费</th>
-                    <th>FIFO盈亏</th>
+                    <th>匹配盈亏</th>
                     <th>备注</th>
                     <th>操作</th>
                   </tr>
@@ -1152,6 +1158,7 @@ td {
               </div>
               <div class="form-actions">
                 <button class="primary-button" id="save-account" type="button">保存账户设置</button>
+                <span class="save-status" id="account-save-status"></span>
               </div>
             </section>
 
@@ -1349,6 +1356,7 @@ const els = {
   pairStartDate: optionalElement("#pair-start-date"),
   pairEndDate: optionalElement("#pair-end-date"),
   initialCash: document.querySelector("#initial-cash"),
+  accountSaveStatus: optionalElement("#account-save-status"),
   commissionRate: document.querySelector("#commission-rate"),
   minCommission: document.querySelector("#min-commission"),
   stampRate: document.querySelector("#stamp-rate"),
@@ -1452,6 +1460,11 @@ function totalFee(trade) {
 
 function roundMoney(value) {
   return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function readAmountInput(input) {
+  const raw = String(input.value || "").replace(/,/g, "").trim();
+  return Number(raw) || 0;
 }
 
 function sortedTrades(trades = state.trades) {
@@ -1666,6 +1679,25 @@ async function fetchQuote(symbol) {
   };
 }
 
+async function fillStockInfo(symbolInput, nameInput, priceInput) {
+  const symbol = normalizeSymbol(symbolInput.value);
+  if (!/^\d{5,6}$/.test(symbol)) return;
+
+  symbolInput.value = symbol;
+  try {
+    const quote = await fetchQuote(symbol);
+    if (quote.name) nameInput.value = quote.name;
+    if (priceInput && quote.price > 0) priceInput.value = Number(quote.price.toFixed(3));
+    state.prices[symbol] = Number(quote.price.toFixed(3));
+    save();
+    updatePreview();
+    renderDashboard();
+    renderPositions();
+  } catch {
+    // Name lookup is a convenience only; manual entry still works when quotes are unavailable.
+  }
+}
+
 async function refreshQuotes() {
   const { positions } = calculatePortfolio();
   const symbols = [...new Set(positions.filter((position) => position.quantity > 0).map((position) => position.symbol))];
@@ -1798,7 +1830,7 @@ function matchedPnlTotal(trades = state.trades) {
 
 function portfolioTotals() {
   const { positions, cash } = calculatePortfolio();
-  return positions.reduce(
+  const totals = positions.reduce(
     (acc, position) => {
       acc.cost += position.cost;
       acc.marketValue += position.marketValue;
@@ -1808,6 +1840,8 @@ function portfolioTotals() {
     },
     { cash, assets: cash, cost: 0, marketValue: 0, floating: 0, realized: 0 },
   );
+  totals.assets = totals.cash + totals.marketValue;
+  return totals;
 }
 
 function setView(viewId) {
@@ -1864,13 +1898,6 @@ function updatePreview() {
   els.previewAmount.textContent = money(amount);
   els.previewFee.textContent = money(fee);
   els.previewNet.textContent = money(net);
-}
-
-function quantityAvailable(symbol, excludeTradeId = "") {
-  const trades = state.trades.filter((trade) => trade.id !== excludeTradeId);
-  const { positions } = calculatePortfolio(trades);
-  const position = positions.find((item) => item.symbol === normalizeSymbol(symbol));
-  return position ? position.quantity : 0;
 }
 
 function renderRecords() {
@@ -1931,7 +1958,7 @@ function renderRecords() {
             <div><dt>数量</dt><dd>${trade.quantity}</dd></div>
             <div><dt>金额</dt><dd>${money(tradeAmount(trade))}</dd></div>
             <div><dt>费用</dt><dd>${money(fees.commission + fees.stampTax + fees.transferFee)}</dd></div>
-            <div><dt>FIFO盈亏</dt><dd class="${classByValue(pnl)}">${trade.side === "sell" ? money(pnl) : "-"}</dd></div>
+            <div><dt>匹配盈亏</dt><dd class="${classByValue(pnl)}">${trade.side === "sell" ? money(pnl) : "-"}</dd></div>
           </dl>
           <p>${trade.note || "无备注"}</p>
           <div class="row-actions">
@@ -2005,7 +2032,7 @@ function renderDashboard() {
   const totals = portfolioTotals();
   const { positions, realizedRows } = calculatePortfolio();
   const totalFees = state.trades.reduce((sum, trade) => sum + totalFee(trade), 0);
-  const assets = totals.cash + totals.marketValue;
+  const assets = totals.assets;
   const initialAssets = (Number(state.settings.initialCash) || 0) + initialPositionCost();
   const totalReturnRate = initialAssets > 0 ? ((assets - initialAssets) / initialAssets) * 100 : 0;
   const matchedRealized = matchedPnlTotal();
@@ -2247,11 +2274,35 @@ function renderSettings() {
     .join("");
 }
 
+function saveAccountSettings() {
+  state.settings.initialCash = readAmountInput(els.initialCash);
+  save();
+  const totals = portfolioTotals();
+  const assets = totals.assets;
+  const initialAssets = state.settings.initialCash + initialPositionCost();
+  const totalReturnRate = initialAssets > 0 ? ((assets - initialAssets) / initialAssets) * 100 : 0;
+
+  els.cash.textContent = money(totals.cash);
+  els.assets.textContent = money(assets);
+  els.totalReturn.textContent = `${number(totalReturnRate, 2)}%`;
+  els.cash.className = classByValue(totals.cash);
+  els.totalReturn.className = classByValue(totalReturnRate);
+  els.accountSaveStatus.textContent = "已保存";
+  window.setTimeout(() => {
+    els.accountSaveStatus.textContent = "";
+  }, 1500);
+  renderAll();
+}
+
 function renderAll() {
-  renderDashboard();
-  renderPositions();
-  renderRecords();
-  renderSettings();
+  const renderers = [renderDashboard, renderPositions, renderRecords, renderSettings];
+  for (const render of renderers) {
+    try {
+      render();
+    } catch (error) {
+      console.error("Render failed:", error);
+    }
+  }
 }
 
 function editTrade(id) {
@@ -2423,6 +2474,10 @@ document.querySelectorAll("[data-jump]").forEach((button) => {
 
 els.form.addEventListener("input", updatePreview);
 els.side.addEventListener("change", updatePreview);
+els.symbol.addEventListener("change", () => fillStockInfo(els.symbol, els.name, els.price));
+els.symbol.addEventListener("blur", () => fillStockInfo(els.symbol, els.name, els.price));
+els.initialSymbol.addEventListener("change", () => fillStockInfo(els.initialSymbol, els.initialName, els.initialPrice));
+els.initialSymbol.addEventListener("blur", () => fillStockInfo(els.initialSymbol, els.initialName, els.initialPrice));
 els.form.addEventListener("submit", (event) => {
   event.preventDefault();
   const trade = readTradeForm();
@@ -2430,14 +2485,6 @@ els.form.addEventListener("submit", (event) => {
   if (!trade.date || !trade.symbol || !trade.name || trade.price <= 0 || trade.quantity <= 0) {
     alert("请完整填写日期、代码、名称、价格和数量。");
     return;
-  }
-
-  if (trade.side === "sell") {
-    const available = quantityAvailable(trade.symbol, trade.id);
-    if (trade.quantity > available) {
-      alert(`可卖数量不足。当前 ${trade.symbol} 可按FIFO卖出 ${number(available, 0)} 股。`);
-      return;
-    }
   }
 
   const index = state.trades.findIndex((item) => item.id === trade.id);
@@ -2453,11 +2500,9 @@ els.form.addEventListener("submit", (event) => {
 document.querySelector("#reset-form").addEventListener("click", resetForm);
 document.querySelector("#sample-data").addEventListener("click", fillSampleData);
 document.querySelector("#export-data").addEventListener("click", exportData);
-document.querySelector("#save-account").addEventListener("click", () => {
-  state.settings.initialCash = Number(els.initialCash.value) || 0;
-  save();
-  renderAll();
-});
+document.querySelector("#save-account").addEventListener("click", saveAccountSettings);
+els.initialCash.addEventListener("input", saveAccountSettings);
+els.initialCash.addEventListener("change", saveAccountSettings);
 document.querySelector("#save-fees").addEventListener("click", () => {
   state.settings.commissionRate = Number(els.commissionRate.value) || 0;
   state.settings.minCommission = Number(els.minCommission.value) || 0;
@@ -2564,10 +2609,12 @@ load();
 resetForm();
 resetInitialPositionForm();
 renderAll();
-window.setTimeout(refreshQuotes, 800);
-window.setInterval(() => {
-  if (!document.hidden) refreshQuotes();
-}, 60000);
+if (location.protocol.startsWith("http")) {
+  window.setTimeout(refreshQuotes, 800);
+  window.setInterval(() => {
+    if (!document.hidden) refreshQuotes();
+  }, 60000);
+}
 
     </script>
   </body>
