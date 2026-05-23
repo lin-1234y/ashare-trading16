@@ -933,6 +933,10 @@ td {
               <strong id="metric-floating">¥0.00</strong>
             </article>
             <article class="metric">
+              <span>当日盈亏</span>
+              <strong id="metric-day-pnl">¥0.00</strong>
+            </article>
+            <article class="metric">
               <span>匹配实现盈亏</span>
               <strong id="metric-realized">¥0.00</strong>
             </article>
@@ -1288,6 +1292,7 @@ const defaultSettings = {
 const state = {
   trades: [],
   prices: {},
+  previousCloses: {},
   initialPositions: [],
   settings: { ...defaultSettings },
 };
@@ -1349,6 +1354,7 @@ const els = {
   marketValue: document.querySelector("#metric-market-value"),
   cost: document.querySelector("#metric-cost"),
   floating: document.querySelector("#metric-floating"),
+  dayPnl: optionalElement("#metric-day-pnl"),
   realized: document.querySelector("#metric-realized"),
   totalFees: optionalElement("#metric-total-fees"),
   tradePairPnlBody: document.querySelector("#trade-pair-pnl-body"),
@@ -1410,6 +1416,18 @@ function marketSecid(symbol) {
   return `0.${code}`;
 }
 
+function allKnownSymbols() {
+  const symbols = new Set();
+  state.initialPositions.forEach((item) => {
+    if (item.symbol) symbols.add(normalizeSymbol(item.symbol));
+  });
+  state.trades.forEach((trade) => {
+    if (trade.symbol) symbols.add(normalizeSymbol(trade.symbol));
+  });
+  Object.keys(state.prices).forEach((symbol) => symbols.add(normalizeSymbol(symbol)));
+  return [...symbols].filter(Boolean);
+}
+
 function load() {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (!raw) return;
@@ -1418,11 +1436,13 @@ function load() {
     const saved = JSON.parse(raw);
     state.trades = Array.isArray(saved.trades) ? saved.trades : [];
     state.prices = saved.prices && typeof saved.prices === "object" ? saved.prices : {};
+    state.previousCloses = saved.previousCloses && typeof saved.previousCloses === "object" ? saved.previousCloses : {};
     state.initialPositions = Array.isArray(saved.initialPositions) ? saved.initialPositions : [];
     state.settings = { ...defaultSettings, ...(saved.settings || {}) };
   } catch {
     state.trades = [];
     state.prices = {};
+    state.previousCloses = {};
     state.initialPositions = [];
     state.settings = { ...defaultSettings };
   }
@@ -1664,7 +1684,7 @@ function jsonp(url, callbackName) {
 async function fetchQuote(symbol) {
   const callbackName = `quote_${normalizeSymbol(symbol)}_${Date.now()}_${Math.random().toString(16).slice(2)}`;
   const secid = marketSecid(symbol);
-  const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=f43,f57,f58,f152&cb=${callbackName}`;
+  const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=f43,f57,f58,f60,f152&cb=${callbackName}`;
   const result = await jsonp(url, callbackName);
   const data = result && result.data;
   if (!data || data.f43 === undefined || data.f43 === "-" || data.f43 === null) {
@@ -1676,6 +1696,7 @@ async function fetchQuote(symbol) {
     symbol: data.f57 || normalizeSymbol(symbol),
     name: data.f58 || "",
     price,
+    previousClose: data.f60 === undefined || data.f60 === "-" || data.f60 === null ? 0 : Number(data.f60) / 10 ** scale,
   };
 }
 
@@ -1689,6 +1710,7 @@ async function fillStockInfo(symbolInput, nameInput, priceInput) {
     if (quote.name) nameInput.value = quote.name;
     if (priceInput && quote.price > 0) priceInput.value = Number(quote.price.toFixed(3));
     state.prices[symbol] = Number(quote.price.toFixed(3));
+    if (quote.previousClose > 0) state.previousCloses[symbol] = Number(quote.previousClose.toFixed(3));
     save();
     updatePreview();
     renderDashboard();
@@ -1699,8 +1721,7 @@ async function fillStockInfo(symbolInput, nameInput, priceInput) {
 }
 
 async function refreshQuotes() {
-  const { positions } = calculatePortfolio();
-  const symbols = [...new Set(positions.filter((position) => position.quantity > 0).map((position) => position.symbol))];
+  const symbols = allKnownSymbols();
 
   if (!symbols.length) {
     els.quoteStatus.textContent = "暂无持仓可更新";
@@ -1713,6 +1734,7 @@ async function refreshQuotes() {
     try {
       const quote = await fetchQuote(symbol);
       state.prices[symbol] = Number(quote.price.toFixed(3));
+      if (quote.previousClose > 0) state.previousCloses[symbol] = Number(quote.previousClose.toFixed(3));
       success += 1;
     } catch {
       // Keep the existing manual price when an individual quote fails.
@@ -1842,6 +1864,17 @@ function portfolioTotals() {
   );
   totals.assets = totals.cash + totals.marketValue;
   return totals;
+}
+
+function calculateDayPnl() {
+  const { positions } = calculatePortfolio();
+  return positions.reduce((sum, position) => {
+    if (position.quantity <= 0) return sum;
+    const current = Number(state.prices[position.symbol]) || 0;
+    const previous = Number(state.previousCloses[position.symbol]) || 0;
+    if (!current || !previous) return sum;
+    return sum + position.quantity * (current - previous);
+  }, 0);
 }
 
 function setView(viewId) {
@@ -2037,6 +2070,7 @@ function renderDashboard() {
   const totalReturnRate = initialAssets > 0 ? ((assets - initialAssets) / initialAssets) * 100 : 0;
   const matchedRealized = matchedPnlTotal();
   const totalPnl = totals.floating + matchedRealized;
+  const dayPnl = calculateDayPnl();
   const sellCount = state.trades.filter((trade) => trade.side === "sell").length;
   const winCount = realizedRows.filter((row) => row.pnl > 0).length;
   const winRate = sellCount ? (winCount / sellCount) * 100 : 0;
@@ -2047,11 +2081,13 @@ function renderDashboard() {
   els.marketValue.textContent = money(totals.marketValue);
   els.cost.textContent = money(totals.cost);
   els.floating.textContent = money(totalPnl);
+  els.dayPnl.textContent = money(dayPnl);
   els.realized.textContent = money(matchedRealized);
   els.totalFees.textContent = money(totalFees);
   els.totalReturn.className = classByValue(totalReturnRate);
   els.cash.className = classByValue(totals.cash);
   els.floating.className = classByValue(totalPnl);
+  els.dayPnl.className = classByValue(dayPnl);
   els.realized.className = classByValue(matchedRealized);
   els.summaryCount.textContent = `${state.trades.length} 笔交易`;
 
@@ -2452,6 +2488,7 @@ function importData(file) {
       const next = JSON.parse(reader.result);
       state.trades = Array.isArray(next.trades) ? next.trades : [];
       state.prices = next.prices && typeof next.prices === "object" ? next.prices : {};
+      state.previousCloses = next.previousCloses && typeof next.previousCloses === "object" ? next.previousCloses : {};
       state.initialPositions = Array.isArray(next.initialPositions) ? next.initialPositions : [];
       state.settings = { ...defaultSettings, ...(next.settings || {}) };
       save();
@@ -2526,6 +2563,7 @@ document.querySelector("#clear-data").addEventListener("click", () => {
   if (!confirm("确定清空全部数据吗？")) return;
   state.trades = [];
   state.prices = {};
+  state.previousCloses = {};
   state.initialPositions = [];
   state.settings = { ...defaultSettings };
   save();
