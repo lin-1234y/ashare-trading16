@@ -925,7 +925,7 @@ td {
               <strong id="metric-market-value">¥0.00</strong>
             </article>
             <article class="metric">
-              <span>持仓成本</span>
+              <span>原始资产</span>
               <strong id="metric-cost">¥0.00</strong>
             </article>
             <article class="metric">
@@ -943,6 +943,10 @@ td {
             <article class="metric">
               <span>手续总费</span>
               <strong id="metric-total-fees">¥0.00</strong>
+            </article>
+            <article class="metric">
+              <span>累计分红</span>
+              <strong id="metric-dividends">¥0.00</strong>
             </article>
           </div>
 
@@ -1252,6 +1256,62 @@ td {
             <div class="mobile-list" id="initial-positions-cards"></div>
           </section>
 
+          <section class="panel spacing-top">
+            <div class="panel-header">
+              <h3>分红与送股/转增</h3>
+              <span>现金分红增加现金；送股/转增增加数量且不增加成本</span>
+            </div>
+            <div class="form-grid">
+              <label>
+                日期
+                <input type="date" id="action-date" />
+              </label>
+              <label>
+                代码
+                <input type="text" id="action-symbol" maxlength="12" placeholder="例如 600519" />
+              </label>
+              <label>
+                名称
+                <input type="text" id="action-name" placeholder="例如 贵州茅台" />
+              </label>
+              <label>
+                类型
+                <select id="action-type">
+                  <option value="dividend">现金分红</option>
+                  <option value="bonus">送股/转增</option>
+                </select>
+              </label>
+              <label>
+                金额或数量
+                <input type="number" id="action-value" min="0" step="0.001" />
+              </label>
+              <label>
+                备注
+                <input type="text" id="action-note" placeholder="例如 10派3、10送2" />
+              </label>
+            </div>
+            <div class="form-actions">
+              <button class="primary-button" id="add-corporate-action" type="button">添加公司行为</button>
+            </div>
+            <div class="table-wrap spacing-top">
+              <table>
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>代码</th>
+                    <th>名称</th>
+                    <th>类型</th>
+                    <th>金额/数量</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="corporate-actions-body"></tbody>
+              </table>
+            </div>
+            <div class="mobile-list" id="corporate-actions-cards"></div>
+          </section>
+
           <div class="panel-grid spacing-top">
             <section class="panel">
               <div class="panel-header">
@@ -1294,6 +1354,7 @@ const state = {
   prices: {},
   previousCloses: {},
   initialPositions: [],
+  corporateActions: [],
   settings: { ...defaultSettings },
 };
 
@@ -1357,6 +1418,7 @@ const els = {
   dayPnl: optionalElement("#metric-day-pnl"),
   realized: document.querySelector("#metric-realized"),
   totalFees: optionalElement("#metric-total-fees"),
+  dividends: optionalElement("#metric-dividends"),
   tradePairPnlBody: document.querySelector("#trade-pair-pnl-body"),
   tradePairPnlCards: optionalElement("#trade-pair-pnl-cards"),
   pairStartDate: optionalElement("#pair-start-date"),
@@ -1377,6 +1439,14 @@ const els = {
   initialDate: document.querySelector("#initial-date"),
   initialPositionsBody: document.querySelector("#initial-positions-body"),
   initialPositionsCards: optionalElement("#initial-positions-cards"),
+  actionDate: optionalElement("#action-date"),
+  actionSymbol: optionalElement("#action-symbol"),
+  actionName: optionalElement("#action-name"),
+  actionType: optionalElement("#action-type"),
+  actionValue: optionalElement("#action-value"),
+  actionNote: optionalElement("#action-note"),
+  corporateActionsBody: optionalElement("#corporate-actions-body"),
+  corporateActionsCards: optionalElement("#corporate-actions-cards"),
 };
 
 const titles = {
@@ -1424,6 +1494,9 @@ function allKnownSymbols() {
   state.trades.forEach((trade) => {
     if (trade.symbol) symbols.add(normalizeSymbol(trade.symbol));
   });
+  state.corporateActions.forEach((action) => {
+    if (action.symbol) symbols.add(normalizeSymbol(action.symbol));
+  });
   Object.keys(state.prices).forEach((symbol) => symbols.add(normalizeSymbol(symbol)));
   return [...symbols].filter(Boolean);
 }
@@ -1438,12 +1511,14 @@ function load() {
     state.prices = saved.prices && typeof saved.prices === "object" ? saved.prices : {};
     state.previousCloses = saved.previousCloses && typeof saved.previousCloses === "object" ? saved.previousCloses : {};
     state.initialPositions = Array.isArray(saved.initialPositions) ? saved.initialPositions : [];
+    state.corporateActions = Array.isArray(saved.corporateActions) ? saved.corporateActions : [];
     state.settings = { ...defaultSettings, ...(saved.settings || {}) };
   } catch {
     state.trades = [];
     state.prices = {};
     state.previousCloses = {};
     state.initialPositions = [];
+    state.corporateActions = [];
     state.settings = { ...defaultSettings };
   }
 }
@@ -1523,9 +1598,48 @@ function buildInitialBooks() {
   return books;
 }
 
+function applyBonusActions(books) {
+  const bonusActions = state.corporateActions
+    .filter((action) => action.type === "bonus")
+    .sort((a, b) => (a.date || "").localeCompare(b.date || ""));
+
+  for (const action of bonusActions) {
+    const key = normalizeSymbol(action.symbol);
+    const quantity = Number(action.value) || 0;
+    if (!key || quantity <= 0) continue;
+
+    const book = books.get(key) || {
+      symbol: key,
+      name: action.name,
+      lots: [],
+      realized: 0,
+      realizedRows: [],
+      buyCount: 0,
+      sellCount: 0,
+      totalFees: 0,
+    };
+    const currentQuantity = book.lots.reduce((sum, lot) => sum + lot.quantity, 0);
+    const totalCost = book.lots.reduce((sum, lot) => sum + lot.quantity * lot.unitCost, 0);
+    const newQuantity = currentQuantity + quantity;
+
+    book.name = action.name || book.name;
+    book.lots = newQuantity > 0
+      ? [{ quantity: newQuantity, unitCost: totalCost / newQuantity, source: action.id, date: action.date }]
+      : [];
+    books.set(key, book);
+  }
+}
+
+function dividendTotal() {
+  return state.corporateActions
+    .filter((action) => action.type === "dividend")
+    .reduce((sum, action) => sum + (Number(action.value) || 0), 0);
+}
+
 function calculatePortfolio(trades = state.trades) {
   const books = buildInitialBooks();
-  let cash = Number(state.settings.initialCash) || 0;
+  applyBonusActions(books);
+  let cash = (Number(state.settings.initialCash) || 0) + dividendTotal();
 
   for (const trade of sortedTrades(trades)) {
     const key = normalizeSymbol(trade.symbol);
@@ -2079,11 +2193,12 @@ function renderDashboard() {
   els.totalReturn.textContent = `${number(totalReturnRate, 2)}%`;
   els.cash.textContent = money(totals.cash);
   els.marketValue.textContent = money(totals.marketValue);
-  els.cost.textContent = money(totals.cost);
+  els.cost.textContent = money(initialAssets);
   els.floating.textContent = money(totalPnl);
   els.dayPnl.textContent = money(dayPnl);
   els.realized.textContent = money(matchedRealized);
   els.totalFees.textContent = money(totalFees);
+  els.dividends.textContent = money(dividendTotal());
   els.totalReturn.className = classByValue(totalReturnRate);
   els.cash.className = classByValue(totals.cash);
   els.floating.className = classByValue(totalPnl);
@@ -2256,6 +2371,7 @@ function renderSettings() {
   els.minCommission.value = state.settings.minCommission;
   els.stampRate.value = state.settings.stampRate;
   els.transferRate.value = state.settings.transferRate;
+  renderCorporateActions();
 
   if (!state.initialPositions.length) {
     els.initialPositionsBody.innerHTML = `<tr><td colspan="8" class="empty-state">暂无初始持仓</td></tr>`;
@@ -2308,6 +2424,81 @@ function renderSettings() {
       `,
     )
     .join("");
+}
+
+function renderCorporateActions() {
+  const rows = [...state.corporateActions].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+
+  if (!rows.length) {
+    els.corporateActionsBody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无分红或送股记录</td></tr>`;
+    els.corporateActionsCards.innerHTML = `<div class="empty-state">暂无分红或送股记录</div>`;
+    return;
+  }
+
+  els.corporateActionsBody.innerHTML = rows
+    .map(
+      (action) => `
+        <tr>
+          <td>${action.date || "-"}</td>
+          <td>${action.symbol}</td>
+          <td>${action.name}</td>
+          <td>${action.type === "dividend" ? "现金分红" : "送股/转增"}</td>
+          <td>${action.type === "dividend" ? money(action.value) : number(action.value, 0)}</td>
+          <td>${action.note || "-"}</td>
+          <td><button class="icon-action" data-delete-action="${action.id}">删除</button></td>
+        </tr>
+      `,
+    )
+    .join("");
+
+  els.corporateActionsCards.innerHTML = rows
+    .map(
+      (action) => `
+        <article class="mobile-card">
+          <div class="mobile-card-head">
+            <strong>${action.name}</strong>
+            <span>${action.symbol}</span>
+          </div>
+          <dl>
+            <div><dt>日期</dt><dd>${action.date || "-"}</dd></div>
+            <div><dt>类型</dt><dd>${action.type === "dividend" ? "现金分红" : "送股/转增"}</dd></div>
+            <div><dt>金额/数量</dt><dd>${action.type === "dividend" ? money(action.value) : number(action.value, 0)}</dd></div>
+            <div><dt>备注</dt><dd>${action.note || "-"}</dd></div>
+          </dl>
+          <div class="row-actions">
+            <button class="icon-action" data-delete-action="${action.id}">删除</button>
+          </div>
+        </article>
+      `,
+    )
+    .join("");
+}
+
+function addCorporateAction() {
+  const action = {
+    id: uid(),
+    date: els.actionDate.value || today(),
+    symbol: normalizeSymbol(els.actionSymbol.value),
+    name: els.actionName.value.trim(),
+    type: els.actionType.value,
+    value: Number(els.actionValue.value) || 0,
+    note: els.actionNote.value.trim(),
+  };
+
+  if (!action.symbol || !action.name || action.value <= 0) {
+    alert("请填写代码、名称、金额或数量。");
+    return;
+  }
+
+  state.corporateActions.push(action);
+  els.actionDate.value = today();
+  els.actionSymbol.value = "";
+  els.actionName.value = "";
+  els.actionType.value = "dividend";
+  els.actionValue.value = "";
+  els.actionNote.value = "";
+  save();
+  renderAll();
 }
 
 function saveAccountSettings() {
@@ -2490,6 +2681,7 @@ function importData(file) {
       state.prices = next.prices && typeof next.prices === "object" ? next.prices : {};
       state.previousCloses = next.previousCloses && typeof next.previousCloses === "object" ? next.previousCloses : {};
       state.initialPositions = Array.isArray(next.initialPositions) ? next.initialPositions : [];
+      state.corporateActions = Array.isArray(next.corporateActions) ? next.corporateActions : [];
       state.settings = { ...defaultSettings, ...(next.settings || {}) };
       save();
       renderAll();
@@ -2515,6 +2707,8 @@ els.symbol.addEventListener("change", () => fillStockInfo(els.symbol, els.name, 
 els.symbol.addEventListener("blur", () => fillStockInfo(els.symbol, els.name, els.price));
 els.initialSymbol.addEventListener("change", () => fillStockInfo(els.initialSymbol, els.initialName, els.initialPrice));
 els.initialSymbol.addEventListener("blur", () => fillStockInfo(els.initialSymbol, els.initialName, els.initialPrice));
+els.actionSymbol.addEventListener("change", () => fillStockInfo(els.actionSymbol, els.actionName, null));
+els.actionSymbol.addEventListener("blur", () => fillStockInfo(els.actionSymbol, els.actionName, null));
 els.form.addEventListener("submit", (event) => {
   event.preventDefault();
   const trade = readTradeForm();
@@ -2551,6 +2745,7 @@ document.querySelector("#save-fees").addEventListener("click", () => {
 });
 document.querySelector("#add-initial-position").addEventListener("click", addInitialPosition);
 optionalElement("#reset-initial-position").addEventListener("click", resetInitialPositionForm);
+optionalElement("#add-corporate-action").addEventListener("click", addCorporateAction);
 optionalElement("#clear-initial-positions").addEventListener("click", () => {
   if (!confirm("确定清空全部初始持仓吗？交易记录不会删除。")) return;
   state.initialPositions = [];
@@ -2565,6 +2760,7 @@ document.querySelector("#clear-data").addEventListener("click", () => {
   state.prices = {};
   state.previousCloses = {};
   state.initialPositions = [];
+  state.corporateActions = [];
   state.settings = { ...defaultSettings };
   save();
   renderAll();
@@ -2643,9 +2839,26 @@ els.initialPositionsCards.addEventListener("click", (event) => {
   renderAll();
 });
 
+els.corporateActionsBody.addEventListener("click", (event) => {
+  const id = event.target.dataset.deleteAction;
+  if (!id) return;
+  state.corporateActions = state.corporateActions.filter((action) => action.id !== id);
+  save();
+  renderAll();
+});
+
+els.corporateActionsCards.addEventListener("click", (event) => {
+  const id = event.target.dataset.deleteAction;
+  if (!id) return;
+  state.corporateActions = state.corporateActions.filter((action) => action.id !== id);
+  save();
+  renderAll();
+});
+
 load();
 resetForm();
 resetInitialPositionForm();
+els.actionDate.value = today();
 renderAll();
 if (location.protocol.startsWith("http")) {
   window.setTimeout(refreshQuotes, 800);
